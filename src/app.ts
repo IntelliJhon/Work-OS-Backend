@@ -131,7 +131,8 @@ app.use('/api/workspace-clients', requireSection('clients') as any, workspaceCli
 app.use('/api/time-logs', requireSection('tasks') as any, timeLogsRouter);
 app.use('/api/leads', requireSection('leads') as any, leadsRouter);
 app.use('/api/campaigns', requireSection('leads') as any, campaignsRouter);
-app.use('/api/directsms', requireSection('clients') as any, directsmsRouter);
+// LeadsNDeals company tool (like Onboarded Clients): not tied to the Clients section switch
+app.use('/api/directsms', directsmsRouter);
 app.use('/api/billing', billingRouter);
 // The assistant works on leads, so it follows the Leads section switch
 app.use('/api/ai', requireSection('leads') as any, aiAssistantRouter);
