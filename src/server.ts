@@ -15,6 +15,7 @@ import { startLeadFollowUps } from './modules/leads/leads.service';
 import { startLowBalanceAlerts } from './modules/clients/low-balance-alerts';
 import { startTaskBalanceChecks } from './modules/clients/task-balance';
 import { startCampaigns } from './modules/campaigns/campaigns.service';
+import { startDirectSms } from './modules/directsms/directsms.service';
 
 const server = app.listen(env.PORT, async () => {
   logger.info(`🚀 Server running on port ${env.PORT} in ${env.NODE_ENV} mode`);
@@ -38,6 +39,7 @@ const server = app.listen(env.PORT, async () => {
   startLowBalanceAlerts();
   startTaskBalanceChecks();
   startCampaigns();
+  startDirectSms();
 });
 
 // Initialize Socket.IO with the HTTP server
