@@ -29,7 +29,7 @@ export const profileSchema = z.object({
   gstPercent: z.number().min(0).max(40).default(18),
   paymentNote: z.string().trim().max(300).default(''),
   defaultTerms: z.array(z.string().trim().max(400)).max(20).default([]),
-  notes: z.string().trim().max(4000).default(''), // anything else the Agent should remember about proposals
+  notes: z.string().trim().max(12000).default(''), // anything else the Agent should remember about proposals
   logo: z.string().max(1_500_000).nullable().default(null), // data:image/...;base64,...
   signature: z.string().max(1_500_000).nullable().default(null),
 });

@@ -1,4 +1,6 @@
 import { Router, type Response, type NextFunction } from 'express';
+import multer from 'multer';
+import { uploadLimiter } from '../../middleware/rateLimiter';
 import { z, ZodError } from 'zod';
 import { authenticate, type AuthRequest } from '../../middleware/auth.middleware';
 import { requireLeadsndeals } from '../../middleware/company.middleware';
@@ -33,9 +35,23 @@ agentRouter.get('/conversations/:id', handle(async (req, res) => {
 agentRouter.delete('/conversations/:id', handle(async (req, res) => {
   res.json({ success: true, data: await AgentService.remove(asker(req), id.parse(req.params.id)) });
 }));
-agentRouter.post('/chat', handle(async (req, res) => {
-  const body = z.object({ conversationId: id.optional(), text: z.string().max(8000) }).parse(req.body ?? {});
-  res.json({ success: true, data: await AgentService.send(asker(req), body) });
+// Up to 5 files × 20 MB (PDF / images); spreadsheets come as CSV text in "sheets" (JSON), read in the browser
+const fileUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024, files: 5, fieldSize: 2 * 1024 * 1024 } });
+const readFiles = (req: AuthRequest, res: Response, next: NextFunction) =>
+  uploadLimiter(req as any, res as any, () =>
+    fileUpload.array('files', 5)(req as any, res as any, (err: any) => {
+      if (!err) return next();
+      const message = err.code === 'LIMIT_FILE_SIZE' ? 'Each file can be at most 20 MB'
+        : err.code === 'LIMIT_FILE_COUNT' ? 'Share at most 5 files at a time' : 'The files could not be read';
+      return res.status(400).json({ error: message, code: 'files' });
+    }));
+const sheetsSchema = z.array(z.object({ name: z.string().max(200), text: z.string().max(400_000) })).max(10);
+
+agentRouter.post('/chat', readFiles as any, handle(async (req, res) => {
+  const body = z.object({ conversationId: id.optional(), text: z.string().max(8000).default(''), sheets: z.string().max(2_000_000).optional() }).parse(req.body ?? {});
+  const sheets = body.sheets ? sheetsSchema.parse(JSON.parse(body.sheets)) : [];
+  const files = ((req as any).files as Express.Multer.File[] | undefined) ?? [];
+  res.json({ success: true, data: await AgentService.send(asker(req), { conversationId: body.conversationId, text: body.text, files, sheets }) });
 }));
 
 agentRouter.get('/memory', handle(async (req, res) => {
