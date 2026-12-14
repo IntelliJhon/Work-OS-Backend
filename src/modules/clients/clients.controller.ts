@@ -18,6 +18,7 @@ import { roleAccess } from '../sections/role-access';
 import { TopUpError, topUpConversationWallet, topUpMainWallet } from './wallet-topups';
 import { addTasks, refreshTaskBalance, setTaskWatch, taskBalances } from './task-balance';
 import { categoryFields } from './client-category';
+import { decryptSecret, encryptSecret } from '../../lib/crypto';
 
 /**
  * Where a stored document lives. The app asks with ?as=link and opens the URL itself: it sends the
@@ -93,10 +94,13 @@ export class ClientsController {
 
       // Retrieve all internal comments / updates for this tenant from PostgreSQL
       const existingNotes = await db.select().from(clientNotes).where(eq(clientNotes.tenantId, tenant.id));
-      const notesMap = new Map<string, { comment: string; authorName?: string | null; updatedAt?: Date }>();
+      const notesMap = new Map<string, { comment: string; facebook: string; authorName?: string | null; updatedAt?: Date }>();
       existingNotes.forEach(n => {
+        let facebook = '';
+        if (n.facebookDetails) { try { facebook = decryptSecret(n.facebookDetails); } catch { facebook = ''; } }
         notesMap.set(n.clientId, {
           comment: n.comment,
+          facebook,
           authorName: n.authorName,
           updatedAt: n.updatedAt,
         });
@@ -126,6 +130,7 @@ export class ClientsController {
           conversationBalance: channels.length ? channels.reduce((sum, c) => sum + c.balance, 0) : null,
           lowBalanceAlert: watched.has(u.id),
           comment: note?.comment || '',
+          facebookDetails: note?.facebook || '',
           commentAuthor: note?.authorName || null,
           commentUpdatedAt: note?.updatedAt ? note.updatedAt.toISOString() : null,
           documents: docs,
@@ -293,6 +298,30 @@ export class ClientsController {
     } catch (err: any) {
       logger.error({ msg: 'ClientsController.setLowBalanceAlert error', error: err.message });
       return res.status(500).json({ error: 'Failed to change the alert' });
+    }
+  }
+
+  /** Facebook account details of an onboarded client (stored encrypted) */
+  static async saveFacebookDetails(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const tenantId = req.user?.tenantId;
+      const clientId = String(req.params.id);
+      const details = typeof req.body?.facebookDetails === 'string' ? req.body.facebookDetails.trim().slice(0, 4000) : '';
+      if (!tenantId || !clientId) {
+        return res.status(400).json({ error: 'Missing tenant or client id' });
+      }
+      const stored = details ? encryptSecret(details) : null;
+      const [existing] = await db.select({ id: clientNotes.id }).from(clientNotes)
+        .where(and(eq(clientNotes.tenantId, tenantId), eq(clientNotes.clientId, clientId))).limit(1);
+      if (existing) {
+        await db.update(clientNotes).set({ facebookDetails: stored, updatedAt: new Date() }).where(eq(clientNotes.id, existing.id));
+      } else {
+        await db.insert(clientNotes).values({ tenantId, clientId, comment: '', facebookDetails: stored });
+      }
+      return res.json({ success: true, facebookDetails: details });
+    } catch (err: any) {
+      logger.error({ msg: 'ClientsController.saveFacebookDetails error', error: err.message });
+      return res.status(500).json({ error: 'Failed to save the Facebook account details' });
     }
   }
 

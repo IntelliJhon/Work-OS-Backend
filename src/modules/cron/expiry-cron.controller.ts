@@ -5,6 +5,7 @@ import { gte } from 'drizzle-orm';
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { WhatsAppService } from '../../services/whatsapp.service';
+import { ACTIVE_EXPIRY_CLIENTS } from './active-clients';
 
 export class ExpiryCronController {
   static async checkSubscriptionExpiries(req: Request, res: Response) {
@@ -62,21 +63,19 @@ export class ExpiryCronController {
       }
 
       const now = new Date();
-      const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      // Calendar days in IST: an alert goes out on the day before the expiry date, once per client and expiry
+      const IST = 5.5 * 3600_000;
+      const istDay = (d: Date) => new Date(d.getTime() + IST).toISOString().slice(0, 10);
+      const today = istDay(now);
+      const tomorrow = istDay(new Date(now.getTime() + 24 * 3600_000));
 
-      const isForce = req.query.force === 'true' || req.body?.force === true;
-
-      // Get existing sent alerts for today to prevent duplicates (bypassed if force=true)
-      const alertsToday = isForce
-        ? []
-        : await db
-            .select()
-            .from(subscriptionExpiryAlerts)
-            .where(gte(subscriptionExpiryAlerts.sentAt, todayStart));
-
-      const sentAlertsKeySet = new Set(
-        alertsToday.map(a => `${a.clientId}_${a.alertMilestone}`)
-      );
+      // Already alerted (any run in the last 3 days, including forced runs): client + expiry date
+      const recent = await db
+        .select()
+        .from(subscriptionExpiryAlerts)
+        .where(gte(subscriptionExpiryAlerts.sentAt, new Date(now.getTime() - 3 * 24 * 3600_000)));
+      const sentAlertsKeySet = new Set(recent.filter((a) => a.expiryDate).map((a) => `${a.clientId}_${istDay(new Date(a.expiryDate!))}`));
+      const teamNumbers = env.EXPIRY_ALERT_NUMBERS.split(',').map((n) => n.trim()).filter(Boolean);
 
       const upcomingExpiries: any[] = [];
       const expiredAccounts: any[] = [];
@@ -89,91 +88,45 @@ export class ExpiryCronController {
         const expiryDate = new Date(client.expiry);
         if (isNaN(expiryDate.getTime())) continue;
 
-        const diffMs = expiryDate.getTime() - now.getTime();
-        const diffDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+        const expiryDay = istDay(expiryDate);
+        const diffDays = Math.round((Date.parse(expiryDay) - Date.parse(today)) / 86_400_000);
 
         const firstName = client.profile?.name?.first || '';
         const lastName = client.profile?.name?.last || '';
         const fullName = `${firstName} ${lastName}`.trim() || client.email?.split('@')[0] || 'Client';
+        const active = ACTIVE_EXPIRY_CLIENTS[client.id];
 
-        let milestone: string | null = null;
+        const clientInfo = { id: client.id, name: fullName, email: client.email, expiryDate: expiryDate.toISOString(), diffDays, activeClient: !!active };
+        if (diffDays <= 7 && diffDays > 0) upcomingExpiries.push(clientInfo);
+        else if (diffDays <= 0) expiredAccounts.push(clientInfo);
 
-        if (diffDays === 7) milestone = '7_DAYS_BEFORE';
-        else if (diffDays === 3) milestone = '3_DAYS_BEFORE';
-        else if (diffDays === 1) milestone = '1_DAY_BEFORE';
-        else if (diffDays <= 0) milestone = 'EXPIRED';
+        // One day before the expiry date, active clients only: the client's numbers + the team numbers
+        if (!active || expiryDay !== tomorrow) continue;
+        const alertKey = `${client.id}_${expiryDay}`;
+        if (sentAlertsKeySet.has(alertKey)) continue;
 
-        const clientInfo = {
-          id: client.id,
-          name: fullName,
-          email: client.email,
-          expiryDate: expiryDate.toISOString(),
-          diffDays,
-          milestone,
-        };
+        const recipients = [...new Set([active.phone, ...teamNumbers].map((n) => n.replace(/[^0-9]/g, '')).filter(Boolean).map((n) => (n.length === 10 ? `91${n}` : n)))];
+        const expiryDateFormatted = expiryDate.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' });
 
-        if (diffDays <= 7 && diffDays > 0) {
-          upcomingExpiries.push(clientInfo);
-        } else if (diffDays <= 0) {
-          expiredAccounts.push(clientInfo);
-        }
-
-        // Send individual 1-Day Expiry Template Message if milestone is 1_DAY_BEFORE
-        if (milestone === '1_DAY_BEFORE') {
-          const alertKey = `${client.id}_${milestone}`;
-          if (!sentAlertsKeySet.has(alertKey)) {
-            // The client's own number when the Partner Panel has one, and always the team (EXPIRY_ALERT_NUMBERS)
-            const ownPhone = String(client.phone || client.profile?.phone || client.mobile || '').trim();
-            const recipients = [...new Set([ownPhone, ...env.EXPIRY_ALERT_NUMBERS.split(',')].map((n) => n.trim()).filter(Boolean))];
-            const clientPhone = recipients.join(', ');
-            const expiryDateFormatted = expiryDate.toLocaleDateString('en-US', { day: '2-digit', month: 'short', year: 'numeric' });
-
-            for (const to of recipients) {
-              try {
-                const res1Day = await WhatsAppService.sendIndividual1DayExpiryAlert(fullName, expiryDateFormatted, to);
-                individualAlertsSent.push({
-                  clientId: client.id,
-                  clientName: fullName,
-                  phone: to,
-                  sent: res1Day.success,
-                  error: res1Day.error,
-                });
-              } catch (err1Day: any) {
-                logger.error({ msg: 'Failed sending 1-day individual alert in cron', client: fullName, to, error: err1Day.message });
-              }
-            }
-
-            newAlertsToInsert.push({
-              clientId: client.id,
-              clientName: fullName,
-              clientEmail: client.email,
-              recipientNumber: clientPhone,
-              alertMilestone: milestone,
-              expiryDate: expiryDate,
-              sentAt: now,
-            });
-            sentAlertsKeySet.add(alertKey);
+        for (const to of recipients) {
+          try {
+            const res1Day = await WhatsAppService.sendIndividual1DayExpiryAlert(active.name, expiryDateFormatted, to);
+            individualAlertsSent.push({ clientId: client.id, clientName: active.name, phone: to, sent: res1Day.success, error: res1Day.error });
+          } catch (err1Day: any) {
+            logger.error({ msg: 'Failed sending 1-day individual alert in cron', client: active.name, to, error: err1Day.message });
           }
         }
-      }
 
-      // Only send fallback test alert to targetRecipient if manually forced (?force=true) and no natural 1-day alert was triggered
-      if (isForce && individualAlertsSent.length === 0 && upcomingExpiries.length > 0) {
-        const targetClient = upcomingExpiries[0];
-        const expiryDateFormatted = new Date(targetClient.expiryDate).toLocaleDateString('en-US', { day: '2-digit', month: 'short', year: 'numeric' });
-        try {
-          const res1DayAlert = await WhatsAppService.sendIndividual1DayExpiryAlert(targetClient.name, expiryDateFormatted, targetRecipient);
-          individualAlertsSent.push({
-            clientId: targetClient.id || 'upcoming_client_alert',
-            clientName: targetClient.name,
-            phone: targetRecipient,
-            sent: res1DayAlert.success,
-            error: res1DayAlert.error,
-            isTargetRecipientAlert: true,
-          });
-        } catch (testErr: any) {
-          logger.error({ msg: 'Failed sending targetRecipient 1-day individual alert in cron', error: testErr.message });
-        }
+        newAlertsToInsert.push({
+          clientId: client.id,
+          clientName: active.name,
+          clientEmail: client.email,
+          recipientNumber: recipients.join(', '),
+          alertMilestone: '1_DAY_BEFORE',
+          expiryDate,
+          sentAt: now,
+        });
+        sentAlertsKeySet.add(alertKey);
       }
 
       // Record new alerts in database

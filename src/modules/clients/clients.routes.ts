@@ -39,6 +39,9 @@ clientsRouter.put('/:id/low-balance-alert', ClientsController.setLowBalanceAlert
 // POST /api/clients/:id/comments - Add or update comment on an onboarded client
 clientsRouter.post('/:id/comments', ClientsController.saveClientComment as any);
 
+// POST /api/clients/:id/facebook - Save the client's Facebook account details
+clientsRouter.post('/:id/facebook', ClientsController.saveFacebookDetails as any);
+
 // --- Client Documents Endpoints ---
 // GET /api/clients/:id/documents - List documents for a client
 clientsRouter.get('/:id/documents', ClientsController.getClientDocuments as any);
