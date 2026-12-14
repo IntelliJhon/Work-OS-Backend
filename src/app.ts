@@ -38,6 +38,7 @@ import { voiceNotesRouter, integrationsRouter } from './modules/voice-notes/voic
 import { leadsIntakeRouter } from './modules/leads/leads-intake.routes';
 import { campaignsRouter, campaignReplyRouter } from './modules/campaigns/campaigns.routes';
 import { directsmsRouter } from './modules/directsms/directsms.routes';
+import { agentRouter } from './modules/agent/agent.routes';
 import { platformRouter } from './modules/whatsapp-bots/whatsapp-bots.routes';
 import { calendarRouter } from './modules/calendar/calendar.routes';
 import { attendanceRouter } from './modules/attendance/attendance.routes';
@@ -82,7 +83,10 @@ app.set('trust proxy', env.TRUST_PROXY_HOPS);
 app.use(helmet());
 // Only the Work OS web app may call the API from a browser (server-to-server callers send no Origin and are unaffected)
 app.use(cors({ origin: allowedOrigins() }));
-app.use(express.json());
+// The Agent's memory carries the logo and signature images, so it takes a larger body
+const jsonDefault = express.json();
+const jsonLarge = express.json({ limit: '4mb' });
+app.use((req, res, next) => (req.path === '/api/agent/memory' ? jsonLarge : jsonDefault)(req, res, next));
 
 // Inject request ID and structured logging
 app.use(requestIdMiddleware);
@@ -133,6 +137,8 @@ app.use('/api/leads', requireSection('leads') as any, leadsRouter);
 app.use('/api/campaigns', requireSection('leads') as any, campaignsRouter);
 // LeadsNDeals company tool (like Onboarded Clients): not tied to the Clients section switch
 app.use('/api/directsms', directsmsRouter);
+// The Agent: database Q&A + proposals (LeadsNDeals Admins)
+app.use('/api/agent', agentRouter);
 app.use('/api/billing', billingRouter);
 // The assistant works on leads, so it follows the Leads section switch
 app.use('/api/ai', requireSection('leads') as any, aiAssistantRouter);
