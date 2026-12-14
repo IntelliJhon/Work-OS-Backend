@@ -32,7 +32,11 @@ const CLAUDE_FILE_SECONDS = 90 * 86_400;
 const MAX_SHEET_CHARS = 150_000;
 const now = () => new Date().toLocaleString('en-IN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: env.WORK_TIMEZONE });
 
-interface Ctx { asker: Asker; conversationId: string }
+interface Ctx { asker: Asker; conversationId: string; signal?: AbortSignal }
+
+// Runs in progress, by the browser's run id, so the user can stop one (one server instance, so memory is enough)
+const RUNS = new Map<string, { userId: string; controller: AbortController }>();
+const STOPPED_TEXT = 'Stopped. Ask again when you are ready.';
 interface Tool<I extends z.ZodRawShape> { description: string; input: I; label: (a: z.infer<z.ZodObject<I>>) => string; run: (ctx: Ctx, a: z.infer<z.ZodObject<I>>) => Promise<unknown> }
 const tool = <I extends z.ZodRawShape>(t: Tool<I>) => t;
 
@@ -193,7 +197,15 @@ export class AgentService {
    * A message from the user, with any files: PDFs and images go to Claude (Files API) to read; spreadsheets arrive
    * already turned into CSV text by the browser (one entry per sheet).
    */
-  static async send(asker: Asker, input: { conversationId?: string; text: string; files?: Express.Multer.File[]; sheets?: { name: string; text: string }[] }) {
+  /** Stops a run the user started (the reply in progress is dropped; the chat stays usable) */
+  static stop(asker: Asker, runId: string) {
+    const run = RUNS.get(runId);
+    if (!run || run.userId !== asker.userId) return { stopped: false };
+    run.controller.abort();
+    return { stopped: true };
+  }
+
+  static async send(asker: Asker, input: { conversationId?: string; text: string; runId?: string; files?: Express.Multer.File[]; sheets?: { name: string; text: string }[] }) {
     if (!claudeAvailable()) throw new AgentError(503, 'ai_not_configured', 'The Agent is not set up yet (ANTHROPIC_API_KEY is missing on the server)');
     const text = input.text.trim();
     const files = input.files ?? [];
@@ -220,7 +232,13 @@ export class AgentService {
     }
     if (text) content.push({ type: 'text', text });
     await db.insert(agentMessages).values({ conversationId: conv.id, role: 'user', content });
-    await this.run({ asker, conversationId: conv.id });
+    const controller = new AbortController();
+    if (input.runId) RUNS.set(input.runId, { userId: asker.userId, controller });
+    try {
+      await this.run({ asker, conversationId: conv.id, signal: controller.signal });
+    } finally {
+      if (input.runId) RUNS.delete(input.runId);
+    }
     await db.update(agentConversations).set({ updatedAt: new Date() }).where(eq(agentConversations.id, conv.id));
     return this.view(asker, conv.id);
   }
@@ -228,7 +246,11 @@ export class AgentService {
   private static async run(ctx: Ctx) {
     const system = await systemPrompt();
     const tools = toolDefs();
+    const stopped = async () => {
+      await db.insert(agentMessages).values({ conversationId: ctx.conversationId, role: 'assistant', content: [{ type: 'text', text: STOPPED_TEXT }] });
+    };
     for (let round = 0; round < MAX_ROUNDS; round++) {
+      if (ctx.signal?.aborted) return stopped();
       const rows = await db.select({ role: agentMessages.role, content: agentMessages.content }).from(agentMessages)
         .where(eq(agentMessages.conversationId, ctx.conversationId)).orderBy(asc(agentMessages.seq));
       const messages = rows.map((r) => ({ role: r.role, content: r.content })) as Param[];
@@ -243,8 +265,9 @@ export class AgentService {
           system,
           tools,
           messages,
-        }, { timeout: 240_000 });
+        }, { timeout: 240_000, signal: ctx.signal });
       } catch (err) {
+        if (ctx.signal?.aborted) return stopped();
         logger.warn({ err, conversationId: ctx.conversationId }, '[Agent] Claude request failed');
         throw new AgentError(502, 'ai_failed', 'The Agent could not answer right now. Please try again.');
       }

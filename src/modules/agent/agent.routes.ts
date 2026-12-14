@@ -48,10 +48,14 @@ const readFiles = (req: AuthRequest, res: Response, next: NextFunction) =>
 const sheetsSchema = z.array(z.object({ name: z.string().max(200), text: z.string().max(400_000) })).max(10);
 
 agentRouter.post('/chat', readFiles as any, handle(async (req, res) => {
-  const body = z.object({ conversationId: id.optional(), text: z.string().max(8000).default(''), sheets: z.string().max(2_000_000).optional() }).parse(req.body ?? {});
+  const body = z.object({ conversationId: id.optional(), runId: id.optional(), text: z.string().max(8000).default(''), sheets: z.string().max(2_000_000).optional() }).parse(req.body ?? {});
   const sheets = body.sheets ? sheetsSchema.parse(JSON.parse(body.sheets)) : [];
   const files = ((req as any).files as Express.Multer.File[] | undefined) ?? [];
-  res.json({ success: true, data: await AgentService.send(asker(req), { conversationId: body.conversationId, text: body.text, files, sheets }) });
+  res.json({ success: true, data: await AgentService.send(asker(req), { conversationId: body.conversationId, runId: body.runId, text: body.text, files, sheets }) });
+}));
+
+agentRouter.post('/chat/stop', handle(async (req, res) => {
+  res.json({ success: true, data: AgentService.stop(asker(req), id.parse(req.body?.runId)) });
 }));
 
 agentRouter.get('/memory', handle(async (req, res) => {
