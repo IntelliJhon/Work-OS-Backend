@@ -40,3 +40,4 @@ export * from './leads';
 export * from './ai_assistant';
 export * from './low_balance_alerts';
 export * from './billing';
+export * from './complaints';

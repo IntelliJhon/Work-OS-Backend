@@ -5,7 +5,6 @@ import { initSocket } from './socket';
 import { startWorkers } from './jobs/workers';
 import { initializeSchedulers } from './jobs/schedulers';
 
-import { startGoogleSheetPolling } from './modules/complaints/complaints.controller';
 import { startTaskReminders } from './modules/calendar/task-reminders.service';
 import { startLeaveEscalation } from './modules/leave/leave.service';
 import { startDueReminders } from './modules/due-reminders/due-reminders.service';
@@ -26,10 +25,9 @@ const server = app.listen(env.PORT, async () => {
     return;
   }
 
-  // Start background jobs & Google Sheet complaint polling
+  // Start background jobs
   startWorkers();
   await initializeSchedulers();
-  startGoogleSheetPolling();
   startTaskReminders();
   startLeaveEscalation();
   startDueReminders();
