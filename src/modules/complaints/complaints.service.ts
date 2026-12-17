@@ -131,6 +131,12 @@ export const ComplaintsService = {
   },
 };
 
+export async function deleteComplaint(id: string) {
+  const [row] = await db.delete(complaints).where(eq(complaints.id, id)).returning({ id: complaints.id, ticketId: complaints.ticketId });
+  if (row) broadcast('complaints_updated', { deleted: row.id });
+  return row ?? null;
+}
+
 /* ---------- Client names for the complaint form (Partner Panel accounts, cached) ---------- */
 
 let clientCache: { at: number; names: { id: string; name: string }[] } | null = null;

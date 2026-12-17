@@ -8,6 +8,7 @@ import {
   COMPLAINT_CHANNELS,
   COMPLAINT_PRIORITIES,
   COMPLAINT_STATUSES,
+  deleteComplaint,
 } from './complaints.service';
 
 /**
@@ -56,6 +57,18 @@ export class ComplaintsController {
         source: 'work-os',
       });
       return res.status(201).json({ success: true, complaint });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async remove(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const id = String(req.params.id);
+      if (!/^[0-9a-f-]{36}$/i.test(id)) return res.status(404).json({ error: 'Complaint not found' });
+      const deleted = await deleteComplaint(id);
+      if (!deleted) return res.status(404).json({ error: 'Complaint not found' });
+      return res.json({ success: true, ticketId: deleted.ticketId });
     } catch (error) {
       next(error);
     }
