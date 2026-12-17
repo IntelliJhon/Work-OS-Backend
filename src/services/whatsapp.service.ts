@@ -84,10 +84,13 @@ export class WhatsAppService {
       return false;
     }
 
-    const complaintText = `[${complaint.ticketId}] ${complaint.details}`;
-    const clientName = complaint.complainantName || 'Client';
-    const contactPhone = complaint.complainantPhone || 'N/A';
-    const formattedTime = new Date(complaint.createdAt || Date.now()).toLocaleString();
+    // Meta rejects template values with line breaks, tabs or 4+ spaces in a row
+    const flat = (t: string, max: number) => t.replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ').trim().slice(0, max) || '-';
+    const complaintText = flat(`[${complaint.ticketId}] ${complaint.category ? complaint.category + ': ' : ''}${complaint.details}`, 900);
+    const person = complaint.complainantName || 'Client';
+    const clientName = flat(complaint.company ? `${complaint.company} (${person})` : person, 200);
+    const contactPhone = flat(complaint.complainantPhone || 'N/A', 40);
+    const formattedTime = new Date(complaint.createdAt || Date.now()).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' });
 
     let allSuccess = true;
 
