@@ -378,6 +378,11 @@ export class WhatsAppService {
     ], options.sender);
   }
 
+  /** Send a template that has no variables */
+  static async sendPlainTemplate(recipientPhone: string, templateName: string, languageCode: string, sender?: WhatsAppSender) {
+    return this.sendTemplateMessage(recipientPhone, templateName, languageCode, [], sender);
+  }
+
   /**
    * Send a template with body variables {{1}}..{{n}} in order. Meta rejects variables containing
    * newlines, tabs or more than 4 consecutive spaces, so values are flattened and length-capped.

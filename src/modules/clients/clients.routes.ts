@@ -41,6 +41,8 @@ clientsRouter.post('/:id/comments', ClientsController.saveClientComment as any);
 
 // POST /api/clients/:id/facebook - Save the client's Facebook account details
 clientsRouter.post('/:id/facebook', ClientsController.saveFacebookDetails as any);
+// POST /api/clients/:id/onboarding-completed - WhatsApp the client that onboarding is done ({ phone, again? })
+clientsRouter.post('/:id/onboarding-completed', ClientsController.sendOnboardingCompleted as any);
 
 // --- Client Documents Endpoints ---
 // GET /api/clients/:id/documents - List documents for a client

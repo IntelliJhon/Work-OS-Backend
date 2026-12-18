@@ -19,6 +19,17 @@ import { TopUpError, topUpConversationWallet, topUpMainWallet } from './wallet-t
 import { addTasks, refreshTaskBalance, setTaskWatch, taskBalances } from './task-balance';
 import { categoryFields } from './client-category';
 import { decryptSecret, encryptSecret } from '../../lib/crypto';
+import { ACTIVE_EXPIRY_CLIENTS } from '../cron/active-clients';
+import { WhatsAppService } from '../../services/whatsapp.service';
+
+/** WhatsApp template sent when a client's verification and onboarding is done (no variables) */
+const ONBOARDING_TEMPLATE = { name: 'verification_onboarding_completed', lang: 'en_US' };
+/** 10-digit Indian numbers get 91 in front; anything else must already carry its country code */
+const toWhatsAppNumber = (raw: unknown) => {
+  const d = String(raw ?? '').replace(/\D/g, '').replace(/^0+/, '');
+  if (d.length === 10) return '91' + d;
+  return d.length >= 11 && d.length <= 15 ? d : '';
+};
 
 /**
  * Where a stored document lives. The app asks with ?as=link and opens the URL itself: it sends the
@@ -94,13 +105,16 @@ export class ClientsController {
 
       // Retrieve all internal comments / updates for this tenant from PostgreSQL
       const existingNotes = await db.select().from(clientNotes).where(eq(clientNotes.tenantId, tenant.id));
-      const notesMap = new Map<string, { comment: string; facebook: string; authorName?: string | null; updatedAt?: Date }>();
+      const notesMap = new Map<string, { comment: string; facebook: string; whatsapp: string | null; onboardedAt: Date | null; onboardedBy: string | null; authorName?: string | null; updatedAt?: Date }>();
       existingNotes.forEach(n => {
         let facebook = '';
         if (n.facebookDetails) { try { facebook = decryptSecret(n.facebookDetails); } catch { facebook = ''; } }
         notesMap.set(n.clientId, {
           comment: n.comment,
           facebook,
+          whatsapp: n.whatsappNumber,
+          onboardedAt: n.onboardedAt,
+          onboardedBy: n.onboardedBy,
           authorName: n.authorName,
           updatedAt: n.updatedAt,
         });
@@ -131,6 +145,10 @@ export class ClientsController {
           lowBalanceAlert: watched.has(u.id),
           comment: note?.comment || '',
           facebookDetails: note?.facebook || '',
+          // Saved number, else phone 1 from the active-clients sheet
+          whatsappNumber: note?.whatsapp || (ACTIVE_EXPIRY_CLIENTS[u.id]?.phone ?? ''),
+          onboardedAt: note?.onboardedAt ? note.onboardedAt.toISOString() : null,
+          onboardedBy: note?.onboardedBy || null,
           commentAuthor: note?.authorName || null,
           commentUpdatedAt: note?.updatedAt ? note.updatedAt.toISOString() : null,
           documents: docs,
@@ -322,6 +340,39 @@ export class ClientsController {
     } catch (err: any) {
       logger.error({ msg: 'ClientsController.saveFacebookDetails error', error: err.message });
       return res.status(500).json({ error: 'Failed to save the Facebook account details' });
+    }
+  }
+
+  /**
+   * Sends the "onboarding completed" WhatsApp template to the client, saves the number used and marks the
+   * client onboarded. Refuses a second send unless `again` is set, so it can't go twice by accident.
+   */
+  static async sendOnboardingCompleted(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const tenantId = req.user?.tenantId;
+      const clientId = String(req.params.id || '');
+      if (!tenantId || !clientId) return res.status(400).json({ error: 'Missing tenant or client id' });
+      const phone = toWhatsAppNumber(req.body?.phone);
+      if (!phone) return res.status(400).json({ error: 'Enter a valid WhatsApp number (10 digits, or with country code)' });
+      const [existing] = await db.select({ id: clientNotes.id, onboardedAt: clientNotes.onboardedAt }).from(clientNotes)
+        .where(and(eq(clientNotes.tenantId, tenantId), eq(clientNotes.clientId, clientId))).limit(1);
+      if (existing?.onboardedAt && req.body?.again !== true) {
+        return res.status(409).json({ error: 'The onboarding message was already sent to this client' });
+      }
+      const sent = await WhatsAppService.sendPlainTemplate(phone, ONBOARDING_TEMPLATE.name, ONBOARDING_TEMPLATE.lang);
+      if (!sent.success) {
+        logger.warn({ msg: 'Onboarding message failed', clientId, error: sent.error });
+        return res.status(502).json({ error: 'WhatsApp did not accept the message. Check the number and try again.' });
+      }
+      const [me] = await db.select({ firstName: users.firstName, lastName: users.lastName }).from(users).where(eq(users.id, req.user!.id)).limit(1);
+      const by = me ? `${me.firstName} ${me.lastName ?? ''}`.trim() : null;
+      const values = { whatsappNumber: phone, onboardedAt: new Date(), onboardedBy: by, updatedAt: new Date() };
+      if (existing) await db.update(clientNotes).set(values).where(eq(clientNotes.id, existing.id));
+      else await db.insert(clientNotes).values({ tenantId, clientId, comment: '', ...values });
+      return res.json({ success: true, whatsappNumber: phone, onboardedAt: values.onboardedAt.toISOString(), onboardedBy: by });
+    } catch (err: any) {
+      logger.error({ msg: 'ClientsController.sendOnboardingCompleted error', error: err.message });
+      return res.status(500).json({ error: 'Failed to send the onboarding message' });
     }
   }
 
