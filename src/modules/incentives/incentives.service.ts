@@ -10,6 +10,7 @@ import { AttendanceService, localParts } from '../attendance/attendance.service'
 import { LEADSNDEALS_TENANT_ID } from '../../middleware/company.middleware';
 import { claude, claudeAvailable, claudeDefaults, replyText } from '../../lib/claude';
 import { logger } from '../../config/logger';
+import { withTenant } from '../../middleware/tenant.middleware';
 
 /**
  * Daily-report incentives (LeadsNDeals only). Every working day of each staff member is scored 0–10:
@@ -55,10 +56,11 @@ const istDay = sql<string>`to_char((${workReports.createdAt} AT TIME ZONE 'UTC')
 
 /** Active staff who are scored: everyone in the workspace except the owner */
 async function staff(tenantId: string) {
-  return db.select({ id: users.id, firstName: users.firstName, lastName: users.lastName, createdAt: users.createdAt })
+  // users has row-level security: read it inside the workspace's tenant context
+  return withTenant(tenantId, (tx) => tx.select({ id: users.id, firstName: users.firstName, lastName: users.lastName, createdAt: users.createdAt })
     .from(users)
     .where(and(eq(users.tenantId, tenantId), isNull(users.deletedAt), ne(users.id, OWNER_ID)))
-    .orderBy(asc(users.firstName));
+    .orderBy(asc(users.firstName))) as Promise<{ id: string; firstName: string; lastName: string | null; createdAt: Date }[]>;
 }
 
 /** Working days per person between from and to: the workspace's weekdays, minus holidays and full days of approved leave */
