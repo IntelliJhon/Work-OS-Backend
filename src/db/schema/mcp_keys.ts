@@ -10,6 +10,8 @@ export const mcpKeys = pgTable('mcp_keys', {
   keyHash: varchar('key_hash', { length: 64 }).notNull().unique(),
   prefix: varchar('prefix', { length: 16 }).notNull(),
   sections: jsonb('sections').$type<string[]>().default([]).notNull(),
+  // Personal key (migration 0065): acts as this person; null = a workspace key (read-only)
+  userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }),
   createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
   lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
   useCount: integer('use_count').default(0).notNull(),

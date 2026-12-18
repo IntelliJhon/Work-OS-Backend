@@ -5,6 +5,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { logger } from '../../config/logger';
 import { McpKeysService, MCP_SECTIONS, type McpContext, type McpSection } from './mcp-keys.service';
 import * as data from './mcp-data';
+import { PERSONAL_TOOLS, PersonalToolError } from './mcp-personal';
 
 /**
  * The Work OS MCP server (Model Context Protocol), for n8n's MCP Client, Claude, ChatGPT and other AI tools.
@@ -117,7 +118,35 @@ export const TOOLS: Record<string, ToolDef> = {
   },
 };
 
+/** A personal key's server: acts only as its owner */
+function buildPersonalServer(ctx: McpContext) {
+  const server = new McpServer(
+    { name: 'work-os', version: '1.0.0' },
+    { instructions: `Work OS for ${ctx.person!.name}. Use submit_daily_report to send their daily work report (dates are India time).` },
+  );
+  for (const [name, def] of Object.entries(PERSONAL_TOOLS)) {
+    server.registerTool(name, {
+      title: def.title,
+      description: def.description,
+      inputSchema: def.input as any,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    }, (async (args: any) => {
+      try {
+        const result = await def.run(ctx, args ?? {});
+        logger.info({ keyId: ctx.keyId, tenantId: ctx.tenantId, userId: ctx.person!.id, tool: name }, '[MCP] Personal tool used');
+        return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+      } catch (err) {
+        if (err instanceof PersonalToolError) return { content: [{ type: 'text', text: err.message }], isError: true };
+        logger.error({ err, keyId: ctx.keyId, tool: name }, '[MCP] Personal tool failed');
+        return { content: [{ type: 'text', text: 'Work OS could not save this right now. Please try again.' }], isError: true };
+      }
+    }) as any);
+  }
+  return server;
+}
+
 function buildServer(ctx: McpContext) {
+  if (ctx.person) return buildPersonalServer(ctx);
   const server = new McpServer(
     { name: 'work-os', version: '1.0.0' },
     {

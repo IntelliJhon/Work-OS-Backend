@@ -39,11 +39,14 @@ export class McpKeyError extends Error {
 
 const hash = (key: string) => crypto.createHash('sha256').update(key).digest('hex');
 
-export interface McpContext { keyId: string; tenantId: string; keyName: string; sections: Set<McpSection> }
+export interface McpContext { keyId: string; tenantId: string; keyName: string; sections: Set<McpSection>; person?: { id: string; name: string; email: string } }
+
+const PERSONAL_PREFIX = 'wos_me_';
+const MAX_PERSONAL = 3;
 
 export class McpKeysService {
   static async list(tenantId: string) {
-    const rows = await db.select().from(mcpKeys).where(eq(mcpKeys.tenantId, tenantId)).orderBy(desc(mcpKeys.createdAt));
+    const rows = await db.select().from(mcpKeys).where(and(eq(mcpKeys.tenantId, tenantId), isNull(mcpKeys.userId))).orderBy(desc(mcpKeys.createdAt));
     const ids = [...new Set(rows.map((r) => r.createdBy).filter((v): v is string => !!v))];
     const creators = ids.length
       ? await withTenant<{ id: string; firstName: string; lastName: string }[]>(tenantId, (tx) =>
@@ -62,7 +65,7 @@ export class McpKeysService {
     if (name.length < 2) throw new McpKeyError(400, 'name', 'Give the key a name, e.g. "n8n daily report"');
     const sections = [...new Set(input.sections)].filter(isMcpSection);
     if (!sections.length) throw new McpKeyError(400, 'sections', 'Choose at least one section the key may read');
-    const active = await db.select({ n: sql<number>`count(*)::int` }).from(mcpKeys).where(and(eq(mcpKeys.tenantId, tenantId), isNull(mcpKeys.revokedAt)));
+    const active = await db.select({ n: sql<number>`count(*)::int` }).from(mcpKeys).where(and(eq(mcpKeys.tenantId, tenantId), isNull(mcpKeys.revokedAt), isNull(mcpKeys.userId)));
     if ((active[0]?.n ?? 0) >= 20) throw new McpKeyError(400, 'too_many', 'A workspace can have at most 20 active keys. Revoke one you no longer use.');
     const key = `wos_mcp_${crypto.randomBytes(24).toString('base64url')}`;
     const [row] = await db.insert(mcpKeys).values({ tenantId, name, keyHash: hash(key), prefix: key.slice(0, 14), sections, createdBy: actorId }).returning();
@@ -71,18 +74,54 @@ export class McpKeysService {
 
   static async revoke(tenantId: string, keyId: string) {
     const [row] = await db.update(mcpKeys).set({ revokedAt: new Date() })
-      .where(and(eq(mcpKeys.id, keyId), eq(mcpKeys.tenantId, tenantId), isNull(mcpKeys.revokedAt))).returning();
+      .where(and(eq(mcpKeys.id, keyId), eq(mcpKeys.tenantId, tenantId), isNull(mcpKeys.revokedAt), isNull(mcpKeys.userId))).returning();
     if (!row) throw new McpKeyError(404, 'not_found', 'Key not found or already revoked');
+    return { revoked: true };
+  }
+
+  // ─── Personal keys: anyone makes their own; the key acts only as them ───────────────
+
+  static async listMine(tenantId: string, userId: string) {
+    const rows = await db.select().from(mcpKeys)
+      .where(and(eq(mcpKeys.tenantId, tenantId), eq(mcpKeys.userId, userId), isNull(mcpKeys.revokedAt)))
+      .orderBy(desc(mcpKeys.createdAt));
+    return rows.map((r) => ({ id: r.id, name: r.name, prefix: r.prefix, createdAt: r.createdAt, lastUsedAt: r.lastUsedAt, useCount: r.useCount }));
+  }
+
+  static async createMine(tenantId: string, userId: string, nameIn: string) {
+    const name = nameIn.trim() || 'Claude';
+    const active = await db.select({ n: sql<number>`count(*)::int` }).from(mcpKeys)
+      .where(and(eq(mcpKeys.tenantId, tenantId), eq(mcpKeys.userId, userId), isNull(mcpKeys.revokedAt)));
+    if ((active[0]?.n ?? 0) >= MAX_PERSONAL) throw new McpKeyError(400, 'too_many', `You can have at most ${MAX_PERSONAL} keys. Remove one you no longer use.`);
+    const key = `${PERSONAL_PREFIX}${crypto.randomBytes(24).toString('base64url')}`;
+    const [row] = await db.insert(mcpKeys).values({ tenantId, userId, name, keyHash: hash(key), prefix: key.slice(0, 13), sections: [], createdBy: userId }).returning();
+    return { id: row.id, name: row.name, prefix: row.prefix, key };
+  }
+
+  static async revokeMine(tenantId: string, userId: string, keyId: string) {
+    const [row] = await db.update(mcpKeys).set({ revokedAt: new Date() })
+      .where(and(eq(mcpKeys.id, keyId), eq(mcpKeys.tenantId, tenantId), eq(mcpKeys.userId, userId), isNull(mcpKeys.revokedAt))).returning();
+    if (!row) throw new McpKeyError(404, 'not_found', 'Key not found or already removed');
     return { revoked: true };
   }
 
   /** The workspace and sections a key may read (sections switched off for the workspace are dropped); null = refused */
   static async authenticate(key: string | undefined): Promise<McpContext | null> {
-    if (!key || !key.startsWith('wos_mcp_') || key.length > 100) return null;
+    if (!key || !(key.startsWith('wos_mcp_') || key.startsWith(PERSONAL_PREFIX)) || key.length > 100) return null;
     const [row] = await db.select().from(mcpKeys).where(and(eq(mcpKeys.keyHash, hash(key)), isNull(mcpKeys.revokedAt))).limit(1);
     if (!row) return null;
     const [t] = await db.select({ active: tenants.isActive }).from(tenants).where(eq(tenants.id, row.tenantId)).limit(1);
     if (!t?.active) return null;
+    if (key.startsWith(PERSONAL_PREFIX) !== !!row.userId) return null;
+    if (row.userId) {
+      // A personal key works only while its person is still in the workspace
+      const [u] = await withTenant<{ firstName: string; lastName: string | null; email: string }[]>(row.tenantId, (tx) =>
+        tx.select({ firstName: users.firstName, lastName: users.lastName, email: users.email }).from(users)
+          .where(and(eq(users.id, row.userId!), eq(users.tenantId, row.tenantId), isNull(users.deletedAt))).limit(1));
+      if (!u) return null;
+      db.update(mcpKeys).set({ lastUsedAt: new Date(), useCount: sql`${mcpKeys.useCount} + 1` }).where(eq(mcpKeys.id, row.id)).catch(() => {});
+      return { keyId: row.id, tenantId: row.tenantId, keyName: row.name, sections: new Set(), person: { id: row.userId, name: `${u.firstName} ${u.lastName ?? ''}`.trim(), email: u.email } };
+    }
     const on = await SectionsService.forTenant(row.tenantId);
     const sections = new Set((row.sections ?? []).filter(isMcpSection).filter((s) => (on as Record<string, boolean>)[NEEDS[s]] !== false));
     // Usage (best effort)

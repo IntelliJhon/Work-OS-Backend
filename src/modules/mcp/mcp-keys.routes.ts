@@ -25,6 +25,25 @@ const adminOnly = (fn: Handler) => (async (req: AuthRequest, res: Response, next
   }
 }) as any;
 
+// Personal keys: anyone, for themselves only
+const own = (fn: Handler) => (async (req: AuthRequest, res: Response, next: NextFunction) => {
+  try { await fn(req, res); } catch (err: any) {
+    if (err instanceof ZodError) return res.status(400).json({ error: err.issues[0]?.message ?? 'Please check the form', code: 'validation' });
+    if (err instanceof McpKeyError) return res.status(err.status).json({ error: err.message, code: err.code });
+    return next(err);
+  }
+}) as any;
+mcpKeysRouter.get('/mine', own(async (req, res) => {
+  res.json({ success: true, data: await McpKeysService.listMine(req.user!.tenantId, req.user!.id) });
+}));
+mcpKeysRouter.post('/mine', own(async (req, res) => {
+  const { name } = z.object({ name: z.string().trim().max(80).default('Claude') }).parse(req.body ?? {});
+  res.status(201).json({ success: true, data: await McpKeysService.createMine(req.user!.tenantId, req.user!.id, name) });
+}));
+mcpKeysRouter.delete('/mine/:id', own(async (req, res) => {
+  res.json({ success: true, data: await McpKeysService.revokeMine(req.user!.tenantId, req.user!.id, z.string().uuid().parse(req.params.id)) });
+}));
+
 mcpKeysRouter.get('/', adminOnly(async (req, res) => {
   res.json({ success: true, data: await McpKeysService.list(req.user!.tenantId), sections: MCP_SECTIONS, tools: TOOL_LIST });
 }));
