@@ -40,6 +40,7 @@ import { leadsIntakeRouter } from './modules/leads/leads-intake.routes';
 import { campaignsRouter, campaignReplyRouter } from './modules/campaigns/campaigns.routes';
 import { directsmsRouter } from './modules/directsms/directsms.routes';
 import { agentRouter } from './modules/agent/agent.routes';
+import { incentivesRouter } from './modules/incentives/incentives.routes';
 import { platformRouter } from './modules/whatsapp-bots/whatsapp-bots.routes';
 import { calendarRouter } from './modules/calendar/calendar.routes';
 import { attendanceRouter } from './modules/attendance/attendance.routes';
@@ -141,6 +142,7 @@ app.use('/api/campaigns', requireSection('leads') as any, campaignsRouter);
 app.use('/api/directsms', directsmsRouter);
 // The Agent: database Q&A + proposals (LeadsNDeals Admins)
 app.use('/api/agent', agentRouter);
+app.use('/api/incentives', incentivesRouter);
 app.use('/api/billing', billingRouter);
 // The assistant works on leads, so it follows the Leads section switch
 app.use('/api/ai', requireSection('leads') as any, aiAssistantRouter);
