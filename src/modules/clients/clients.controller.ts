@@ -24,6 +24,8 @@ import { WhatsAppService } from '../../services/whatsapp.service';
 
 /** WhatsApp template sent when a client's verification and onboarding is done (no variables) */
 const ONBOARDING_TEMPLATE = { name: 'verification_onboarding_completed', lang: 'en_US' };
+/** Clients created before the Onboarding Completed button existed count as already onboarded (no message) */
+const ONBOARDING_BUTTON_FROM = Date.parse('2026-12-18T00:00:00+05:30');
 /** 10-digit Indian numbers get 91 in front; anything else must already carry its country code */
 const toWhatsAppNumber = (raw: unknown) => {
   const d = String(raw ?? '').replace(/\D/g, '').replace(/^0+/, '');
@@ -149,6 +151,8 @@ export class ClientsController {
           whatsappNumber: note?.whatsapp || (ACTIVE_EXPIRY_CLIENTS[u.id]?.phone ?? ''),
           onboardedAt: note?.onboardedAt ? note.onboardedAt.toISOString() : null,
           onboardedBy: note?.onboardedBy || null,
+          // Existing client from before the button: shown as onboarded, no button
+          onboardingExisting: !note?.onboardedAt && !(Date.parse(String((u as any).created_at ?? '')) >= ONBOARDING_BUTTON_FROM),
           commentAuthor: note?.authorName || null,
           commentUpdatedAt: note?.updatedAt ? note.updatedAt.toISOString() : null,
           documents: docs,
