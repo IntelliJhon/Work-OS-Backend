@@ -1,4 +1,5 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
+import multer from 'multer';
 import { z, ZodError } from 'zod';
 import { eq } from 'drizzle-orm';
 import { authenticate, type AuthRequest } from '../../middleware/auth.middleware';
@@ -39,6 +40,8 @@ const sequenceSchema = z.object({
     templateName: z.string().trim().min(1).max(120),
     language: z.string().trim().min(2).max(10).optional(),
     params: z.array(z.enum(CAMPAIGN_PARAMS)).max(10).optional(),
+    headerType: z.enum(['video', 'image']).nullish(),
+    headerUrl: z.string().trim().url('The video or image link is not valid').startsWith('https://', 'The video or image link must start with https://').max(1000).nullish(),
   })).min(1, 'Add at least one message').max(20),
 });
 
@@ -48,6 +51,18 @@ campaignsRouter.get('/', handle(async (req, res, admin) => {
 campaignsRouter.get('/template-sets', handle(async (_req, res) => {
   res.json({ success: true, data: await CampaignsService.templateSets() });
 }));
+campaignsRouter.get('/templates', handle(async (_req, res) => {
+  res.json({ success: true, data: await CampaignsService.templates() });
+}));
+// POST /api/campaigns/media (multipart: file) - the video or image a template starts with
+const mediaUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 16 * 1024 * 1024, files: 1 } });
+campaignsRouter.post('/media', handle(async (req, res) => {
+  await new Promise<void>((resolve, reject) => mediaUpload.single('file')(req as any, res as any, (err: any) => (err
+    ? reject(new CampaignError(400, 'file', err.code === 'LIMIT_FILE_SIZE' ? 'The file can be at most 16 MB' : 'The file could not be read')) : resolve())));
+  const file = (req as any).file as Express.Multer.File | undefined;
+  if (!file) throw new CampaignError(400, 'file', 'Choose a file');
+  res.status(201).json({ success: true, data: await CampaignsService.uploadMedia(file) });
+}, true));
 campaignsRouter.get('/preview', handle(async (req, res) => {
   const category = typeof req.query.category === 'string' ? req.query.category.slice(0, 80) : '';
   res.json({ success: true, data: await CampaignsService.preview(req.user!.tenantId, category) });

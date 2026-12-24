@@ -11,6 +11,8 @@ export type StopReason = 'replied' | 'interested' | 'demo' | 'not_interested' | 
 export const CAMPAIGN_PARAMS = ['name', 'company', 'category', 'subcategory'] as const;
 export type CampaignParam = typeof CAMPAIGN_PARAMS[number];
 
+export type StepHeaderType = 'video' | 'image';
+
 export const campaignSequences = pgTable('campaign_sequences', {
   id: uuid('id').primaryKey().defaultRandom(),
   tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
@@ -29,6 +31,9 @@ export const campaignSteps = pgTable('campaign_steps', {
   templateName: varchar('template_name', { length: 120 }).notNull(),
   language: varchar('language', { length: 10 }).default('en').notNull(),
   params: text('params').array().default([]).notNull(),
+  // Templates with a video or image at the top: its type and the public link sent with every message
+  headerType: varchar('header_type', { length: 10 }).$type<StepHeaderType>(),
+  headerUrl: text('header_url'),
 });
 
 export const campaignEnrolments = pgTable('campaign_enrolments', {

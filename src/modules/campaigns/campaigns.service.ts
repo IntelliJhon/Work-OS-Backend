@@ -2,7 +2,7 @@ import { and, asc, desc, eq, inArray, isNull, lte, sql } from 'drizzle-orm';
 import { db } from '../../db';
 import {
   CAMPAIGN_PARAMS, campaignBatches, campaignEnrolments, campaignMessages, campaignOptouts, campaignSequences, campaignSteps,
-  type CampaignParam, type EnrolmentKind, type StopReason,
+  type CampaignParam, type EnrolmentKind, type StepHeaderType, type StopReason,
 } from '../../db/schema/campaigns';
 import { leadActivity, leads } from '../../db/schema/leads';
 import { clientEnquiries } from '../../db/schema/client_enquiries';
@@ -10,6 +10,7 @@ import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { normalizePhone } from '../../lib/phone';
 import { WhatsAppService } from '../../services/whatsapp.service';
+import { uploadStream } from '../uploads/cloudinary';
 import { everyRound } from '../../jobs/background-clock';
 
 /**
@@ -42,7 +43,10 @@ type Contact = { kind: EnrolmentKind; refId: string; phone: string | null; name:
 
 // ─── Sequences ────────────────────────────────────────────────────────────────
 
-export interface StepInput { day: number; templateName: string; language?: string; params?: string[] }
+export interface StepInput { day: number; templateName: string; language?: string; params?: string[]; headerType?: StepHeaderType | null; headerUrl?: string | null }
+
+/** What a campaign needs to know about a WAAU template. `header`: the media type at its top, in small letters (video, image, document…) */
+export interface TemplateInfo { name: string; language: string; status: string; variables: number; header: string | null; buttons: string[] }
 
 export class CampaignsService {
   static async listSequences(tenantId: string) {
@@ -81,12 +85,13 @@ export class CampaignsService {
     const category = input.category.trim().replace(/\s+/g, ' ').slice(0, 80);
     if (!category) throw new CampaignError(400, 'category', 'Choose the category');
     const steps = input.steps
-      .map((s) => ({ day: Math.round(s.day), templateName: s.templateName.trim(), language: (s.language || 'en').trim(), params: (s.params ?? []).filter((p): p is CampaignParam => (CAMPAIGN_PARAMS as readonly string[]).includes(p)) }))
+      .map((s) => ({ day: Math.round(s.day), templateName: s.templateName.trim(), language: (s.language || 'en').trim(), params: (s.params ?? []).filter((p): p is CampaignParam => (CAMPAIGN_PARAMS as readonly string[]).includes(p)), headerType: s.headerUrl?.trim() ? s.headerType ?? null : null, headerUrl: s.headerType ? s.headerUrl?.trim() || null : null }))
       .filter((s) => s.templateName);
     if (!steps.length) throw new CampaignError(400, 'steps', 'Add at least one message');
     if (steps.some((s) => s.day < 1 || s.day > 365)) throw new CampaignError(400, 'day', 'Days go from 1 to 365');
     if (new Set(steps.map((s) => s.day)).size !== steps.length) throw new CampaignError(400, 'day', 'Two messages are on the same day');
     if (steps.some((s) => !/^[a-z0-9_]{1,120}$/.test(s.templateName))) throw new CampaignError(400, 'template', 'Template names use small letters, numbers and _ (as in WAAU)');
+    await this.matchTemplates(steps, input.active);
     const repeat = input.repeatEveryDays && input.repeatEveryDays > 0 ? Math.min(Math.round(input.repeatEveryDays), 365) : null;
 
     const sameCategory = await db.select({ id: campaignSequences.id }).from(campaignSequences)
@@ -108,11 +113,44 @@ export class CampaignsService {
   }
 
   /**
+   * Fits each step to its WAAU template: no more variables than the template has, and the right media type. A campaign
+   * that is on must be sendable, so a missing video/image or variable is refused. Nothing is checked when WAAU can't be reached.
+   */
+  private static async matchTemplates(steps: { templateName: string; language: string; params: CampaignParam[]; headerType: StepHeaderType | null; headerUrl: string | null }[], active: boolean) {
+    const all = await this.templates().catch((err) => { logger.warn({ err: err?.message }, '[Campaigns] Templates not checked'); return [] as TemplateInfo[]; });
+    for (const s of steps) {
+      const t = all.find((x) => x.name === s.templateName && x.language === s.language) ?? all.find((x) => x.name === s.templateName);
+      if (!t) continue;
+      s.language = t.language;
+      s.params = s.params.slice(0, t.variables);
+      if (active && s.params.length < t.variables) throw new CampaignError(400, 'params', `${t.name} needs ${t.variables} variable${t.variables > 1 ? 's' : ''}. Choose them under Variables`);
+      if (t.header !== 'video' && t.header !== 'image') {
+        if (t.header && active) throw new CampaignError(400, 'header', `${t.name} starts with a ${t.header}. Campaigns can send templates with a video or an image`);
+        s.headerType = null; s.headerUrl = null;
+        continue;
+      }
+      if (s.headerType !== t.header) s.headerUrl = null;
+      s.headerType = s.headerUrl ? t.header : null;
+      if (active && !s.headerUrl) throw new CampaignError(400, 'media', `${t.name} starts with ${t.header === 'video' ? 'a video' : 'an image'}. Add the ${t.header} to that message first`);
+    }
+  }
+
+  /** The video or image at the top of a template: stored publicly, as WhatsApp downloads it from the link */
+  static async uploadMedia(file: { buffer: Buffer; mimetype: string; size: number; originalname: string }) {
+    const type: StepHeaderType | null = file.mimetype === 'video/mp4' ? 'video' : ['image/jpeg', 'image/png'].includes(file.mimetype) ? 'image' : null;
+    if (!type) throw new CampaignError(400, 'file', 'Use an MP4 video, or a JPG or PNG image');
+    const max = type === 'video' ? 16 : 5;
+    if (file.size > max * 1024 * 1024) throw new CampaignError(400, 'file', `WhatsApp allows ${type === 'video' ? 'videos' : 'images'} up to ${max} MB`);
+    const r = await uploadStream(file.buffer, 'campaigns', file.originalname);
+    return { type, url: r.secure_url as string };
+  }
+
+  /**
    * Template sets from WAAU: approved/pending templates named <set>_day<N> and <set>_monthly, grouped by <set>
    * (e.g. society_ml_day1 … society_ml_monthly → "society_ml"). The monthly one goes 30 days after the last day and then
    * repeats. Variables are filled in order: contact name, company, category, subcategory.
    */
-  static async templateSets() {
+  private static async fetchTemplates(): Promise<any[]> {
     if (!env.CRM_WABA_ID) return [];
     const all: any[] = [];
     let url: string | null = `${(env.CRM_API_URL || 'https://crmapi.waau.in/api/meta').replace(/\/$/, '')}/v19.0/${env.CRM_WABA_ID}/message_templates?limit=200`;
@@ -123,6 +161,25 @@ export class CampaignsService {
       all.push(...(j.data ?? []));
       url = j.paging?.next ?? null;
     }
+    return all;
+  }
+
+  /** Every WAAU template that isn't rejected (approved first when a name has more than one language) */
+  static async templates(): Promise<TemplateInfo[]> {
+    return (await this.fetchTemplates()).map((t) => {
+      const part = (type: string) => (t.components ?? []).find((c: any) => c.type === type);
+      const format = String(part('HEADER')?.format ?? 'TEXT').toLowerCase();
+      return {
+        name: String(t.name ?? ''), language: t.language || 'en', status: String(t.status || '').toUpperCase(),
+        variables: new Set(String(part('BODY')?.text ?? '').match(/\{\{\w+\}\}/g) ?? []).size,
+        header: format === 'text' ? null : format,
+        buttons: (part('BUTTONS')?.buttons ?? []).map((b: any) => String(b.text ?? '')),
+      };
+    }).filter((t) => t.name && t.status !== 'REJECTED').sort((a, b) => a.name.localeCompare(b.name) || Number(b.status === 'APPROVED') - Number(a.status === 'APPROVED'));
+  }
+
+  static async templateSets() {
+    const all = await this.fetchTemplates();
     const sets = new Map<string, { name: string; steps: { day: number; templateName: string; language: string; status: string; params: CampaignParam[]; buttons: string[]; monthly: boolean }[] }>();
     for (const t of all) {
       const m = /^(.+)_(?:day(\d{1,3})|monthly)$/.exec(String(t.name ?? ''));
@@ -355,7 +412,10 @@ export class CampaignsService {
             template: {
               language: { policy: 'deterministic', code: step.language || 'en' },
               name: step.templateName,
-              components: params.length ? [{ type: 'body', parameters: params.map((p) => ({ type: 'text', text: `{{${p}}}` })) }] : [],
+              components: [
+                ...(step.headerType && step.headerUrl ? [{ type: 'header', parameters: [{ type: step.headerType, [step.headerType]: { link: step.headerUrl } }] }] : []),
+                ...(params.length ? [{ type: 'body', parameters: params.map((p) => ({ type: 'text', text: `{{${p}}}` })) }] : []),
+              ],
             },
           }],
         });
