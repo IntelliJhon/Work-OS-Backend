@@ -76,6 +76,10 @@ campaignsRouter.put('/:id', handle(async (req, res) => {
 campaignsRouter.delete('/:id', handle(async (req, res) => {
   res.json({ success: true, data: await CampaignsService.deleteSequence(req.user!.tenantId, id.parse(req.params.id)) });
 }, true));
+// GET /api/campaigns/:id/report - totals and every contact's answer and delivery (the page makes the Excel file)
+campaignsRouter.get('/:id/report', handle(async (req, res) => {
+  res.json({ success: true, data: await CampaignsService.report(req.user!.tenantId, id.parse(req.params.id)) });
+}));
 campaignsRouter.post('/:id/enrol-existing', handle(async (req, res) => {
   res.json({ success: true, data: await CampaignsService.enrolExisting(req.user!.tenantId, id.parse(req.params.id)) });
 }, true));

@@ -466,13 +466,89 @@ export class CampaignsService {
       sql`${campaignBatches.waauCampaignId} is not null`, sql`${campaignBatches.createdAt} >= ${since}`,
       sql`(${campaignBatches.reportAt} is null or ${campaignBatches.reportAt} < ${stale})`,
     )).limit(10);
-    for (const b of batches) {
-      const r = await this.waau('GET', `/crm/campaign/${encodeURIComponent(b.waauCampaignId!)}/report`).catch(() => null);
-      const rows: any[] = Array.isArray(r?.report) ? r.report : [];
-      const sum = (k: string) => rows.reduce((a, x) => a + (Number(x?.report?.[k]) || 0), 0);
-      await db.update(campaignBatches).set({ sent: sum('sent'), delivered: sum('delivered'), read: sum('read'), replied: sum('replied'), failed: sum('failed'), reportAt: new Date() })
-        .where(eq(campaignBatches.id, b.id));
+    for (const b of batches) await this.refreshBatch(b);
+  }
+
+  /** Latest WAAU counts of one sent campaign. The counts we have stay when WAAU does not answer. */
+  private static async refreshBatch(b: typeof campaignBatches.$inferSelect) {
+    const r = await this.waau('GET', `/crm/campaign/${encodeURIComponent(b.waauCampaignId!)}/report`).catch(() => null);
+    const rows: any[] = Array.isArray(r?.report) ? r.report : [];
+    const sum = (k: string) => rows.reduce((a, x) => a + (Number(x?.report?.[k]) || 0), 0);
+    const counts = rows.length ? { sent: sum('sent'), delivered: sum('delivered'), read: sum('read'), replied: sum('replied'), failed: sum('failed') } : {};
+    await db.update(campaignBatches).set({ ...counts, reportAt: new Date() }).where(eq(campaignBatches.id, b.id));
+  }
+
+  /**
+   * Everything for a campaign's Excel report: totals and one row per contact with their answer and delivery.
+   * WAAU only counts deliveries per send, so a contact is 'delivered' or 'failed' only where that is certain
+   * (they answered, or the whole send had the same result); otherwise 'unknown'.
+   */
+  static async report(tenantId: string, sequenceId: string) {
+    const [seq] = await db.select().from(campaignSequences).where(and(eq(campaignSequences.id, sequenceId), eq(campaignSequences.tenantId, tenantId))).limit(1);
+    if (!seq) throw new CampaignError(404, 'not_found', 'Campaign not found');
+    const ofSequence = () => db.select().from(campaignBatches).where(eq(campaignBatches.sequenceId, seq.id)).orderBy(asc(campaignBatches.createdAt));
+
+    // Fresh counts first, for at most 20 seconds (recent sends, and older ones that never got complete counts)
+    const now = Date.now();
+    const queue = (await ofSequence()).reverse().filter((b) => {
+      if (!b.waauCampaignId) return false;
+      const checked = b.reportAt?.getTime() ?? 0;
+      if (now - b.createdAt.getTime() < 7 * DAY) return now - checked > 2 * 60 * 1000;
+      return b.delivered + b.failed < b.recipients && now - checked > DAY;
+    });
+    await Promise.all(Array.from({ length: 8 }, async () => {
+      for (let b = queue.shift(); b && Date.now() - now < 20_000; b = queue.shift()) await this.refreshBatch(b);
+    }));
+
+    const batches = await ofSequence();
+    const contacts = await db.select().from(campaignEnrolments).where(eq(campaignEnrolments.sequenceId, seq.id)).orderBy(asc(campaignEnrolments.name));
+    const messages = await db.select({
+      batchId: campaignMessages.batchId, enrolmentId: campaignMessages.enrolmentId, templateName: campaignMessages.templateName,
+      kind: campaignMessages.kind, text: campaignMessages.text, error: campaignMessages.error, createdAt: campaignMessages.createdAt,
+    }).from(campaignMessages).innerJoin(campaignEnrolments, eq(campaignMessages.enrolmentId, campaignEnrolments.id))
+      .where(eq(campaignEnrolments.sequenceId, seq.id)).orderBy(asc(campaignMessages.createdAt));
+    const byContact = new Map<string, typeof messages>();
+    const byBatch = new Map<string, Set<string>>();
+    for (const m of messages) {
+      byContact.set(m.enrolmentId, [...(byContact.get(m.enrolmentId) ?? []), m]);
+      if (m.kind === 'sent' && m.batchId) byBatch.set(m.batchId, (byBatch.get(m.batchId) ?? new Set()).add(m.enrolmentId));
     }
+
+    type Delivery = 'delivered' | 'failed' | 'unknown';
+    const result = new Map<string, Delivery>(); // batch:contact
+    for (const b of batches) {
+      const members = [...(byBatch.get(b.id) ?? [])];
+      // An answer proves that the last message before it arrived
+      const answered = members.filter((id) => {
+        const list = byContact.get(id)!;
+        const at = list.findIndex((m) => m.kind === 'sent' && m.batchId === b.id);
+        return list.slice(at + 1).find((m) => m.kind !== 'failed')?.kind === 'reply';
+      });
+      const others = members.filter((id) => !answered.includes(id));
+      const rest: Delivery = b.delivered >= b.recipients ? 'delivered' : b.failed > 0 && b.failed >= others.length ? 'failed' : 'unknown';
+      for (const id of members) result.set(`${b.id}:${id}`, answered.includes(id) ? 'delivered' : rest);
+    }
+
+    const rows = contacts.map((e) => {
+      const mine = byContact.get(e.id) ?? [];
+      const sent = mine.filter((m) => m.kind === 'sent');
+      const reply = mine.filter((m) => m.kind === 'reply').pop();
+      const results = sent.map((m) => (m.batchId ? result.get(`${m.batchId}:${e.id}`) : undefined) ?? 'unknown');
+      const delivery: Delivery | 'not_sent' = results.includes('delivered') ? 'delivered'
+        : sent.length ? results[results.length - 1] : e.lastError ? 'failed' : e.stepsSent ? 'unknown' : 'not_sent';
+      return {
+        name: e.name, company: e.company, phone: e.phone, category: e.category, subcategory: e.subcategory, kind: e.kind,
+        status: e.status, stopReason: e.stopReason, messagesSent: Math.max(sent.length, e.stepsSent), lastTemplate: sent[sent.length - 1]?.templateName ?? null,
+        lastSentAt: e.lastSentAt, nextSendAt: e.nextSendAt, delivery, error: sent.length ? null : e.lastError,
+        answer: reply?.text ?? null, answeredAt: reply?.createdAt ?? null,
+      };
+    });
+    const total = (k: 'recipients' | 'delivered' | 'read' | 'failed') => batches.reduce((a, b) => a + b[k], 0);
+    return {
+      category: seq.category, active: seq.active, createdAt: new Date(),
+      messages: { sent: total('recipients'), delivered: total('delivered'), read: total('read'), failed: total('failed') },
+      contacts: rows,
+    };
   }
 
   // ─── Replies ────────────────────────────────────────────────────────────────
