@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, lte, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNull, lte, ne, or, sql } from 'drizzle-orm';
 import { db } from '../../db';
 import {
   CAMPAIGN_PARAMS, campaignBatches, campaignEnrolments, campaignMessages, campaignOptouts, campaignSequences, campaignSteps,
@@ -35,6 +35,8 @@ const SEND_FROM_HOUR = 9;
 const SEND_UNTIL_HOUR = 19;
 // At most this many contacts per background round (every 15 min); each message goes out as one WAAU bulk campaign
 const MAX_PER_ROUND = 500;
+// Answers still count this long after a contact's last message, also when their sequence has finished
+const REPLY_WINDOW_DAYS = 30;
 
 const localHour = (d: Date) => Number(d.toLocaleString('en-GB', { hour: '2-digit', hourCycle: 'h23', timeZone: env.WORK_TIMEZONE }));
 const lc = (s: string | null | undefined) => (s ?? '').trim().toLowerCase();
@@ -483,10 +485,6 @@ export class CampaignsService {
   static async handleReply(tenantId: string, input: { phone: string; text?: string | null; button?: string | null }) {
     const phone = normalizePhone(input.phone);
     if (!phone) throw new CampaignError(400, 'phone', 'Invalid number');
-    const active = await db.select().from(campaignEnrolments).where(and(
-      eq(campaignEnrolments.tenantId, tenantId), eq(campaignEnrolments.phone, phone), sql`${campaignEnrolments.status} <> 'stopped'`,
-    ));
-    if (!active.length) return { handled: false as const };
     const said = (input.button || input.text || '').trim();
     const t = lc(said);
     const kind: StopReason = /not\s*interested|^no thanks?$/.test(t) ? 'not_interested'
@@ -494,9 +492,19 @@ export class CampaignsService {
         : /book.*demo|^demo$/.test(t) ? 'demo'
           : /^interested$|^yes,? (i'?m )?interested/.test(t) ? 'interested'
             : 'replied';
+    // Running sequences, and recent ones that ended after their last message (a one-time campaign ends as soon as it
+    // is sent). Someone who only wrote something can still tap a button afterwards.
+    const ended: StopReason[] = kind === 'replied' ? ['finished'] : ['finished', 'replied'];
+    const active = await db.select().from(campaignEnrolments).where(and(
+      eq(campaignEnrolments.tenantId, tenantId), eq(campaignEnrolments.phone, phone),
+      or(ne(campaignEnrolments.status, 'stopped'), and(
+        inArray(campaignEnrolments.stopReason, ended), gte(campaignEnrolments.lastSentAt, new Date(Date.now() - REPLY_WINDOW_DAYS * DAY)),
+      )),
+    )).orderBy(sql`${campaignEnrolments.lastSentAt} desc nulls last`);
+    if (!active.length) return { handled: false as const };
 
     for (const e of active) {
-      await this.stopEnrolment(e.id, kind);
+      await db.update(campaignEnrolments).set({ status: 'stopped', stopReason: kind, stoppedAt: new Date(), nextSendAt: null }).where(eq(campaignEnrolments.id, e.id));
       await db.insert(campaignMessages).values({ enrolmentId: e.id, day: 0, templateName: '-', kind: 'reply', text: said.slice(0, 1000) || null });
     }
     if (kind === 'not_interested' || kind === 'opted_out') {
