@@ -19,6 +19,10 @@ export const campaignSequences = pgTable('campaign_sequences', {
   category: varchar('category', { length: 80 }).notNull(),
   active: boolean('active').default(false).notNull(),
   repeatEveryDays: integer('repeat_every_days').default(30),
+  // Scheduled: switches itself on at this moment and adds the category's contacts (empty once started)
+  startAt: timestamp('start_at', { withTimezone: true }),
+  // Only the contacts of the start get it; the campaign switches itself off when they are done
+  oneTime: boolean('one_time').default(false).notNull(),
   createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),

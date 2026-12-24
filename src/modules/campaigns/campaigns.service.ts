@@ -83,7 +83,7 @@ export class CampaignsService {
   }
 
   /** Creates or updates a category's sequence and replaces its steps */
-  static async saveSequence(tenantId: string, userId: string, input: { id?: string; category: string; active: boolean; repeatEveryDays: number | null; steps: StepInput[] }) {
+  static async saveSequence(tenantId: string, userId: string, input: { id?: string; category: string; active: boolean; repeatEveryDays: number | null; startAt?: string | null; oneTime?: boolean; steps: StepInput[] }) {
     const category = input.category.trim().replace(/\s+/g, ' ').slice(0, 80);
     if (!category) throw new CampaignError(400, 'category', 'Choose the category');
     const steps = input.steps
@@ -93,7 +93,15 @@ export class CampaignsService {
     if (steps.some((s) => s.day < 1 || s.day > 365)) throw new CampaignError(400, 'day', 'Days go from 1 to 365');
     if (new Set(steps.map((s) => s.day)).size !== steps.length) throw new CampaignError(400, 'day', 'Two messages are on the same day');
     if (steps.some((s) => !/^[a-z0-9_]{1,120}$/.test(s.templateName))) throw new CampaignError(400, 'template', 'Template names use small letters, numbers and _ (as in WAAU)');
-    await this.matchTemplates(steps, input.active);
+    // On now, or on by itself later (startAt)
+    const startAt = !input.active && input.startAt ? new Date(input.startAt) : null;
+    if (startAt) {
+      if (startAt.getTime() <= Date.now()) throw new CampaignError(400, 'start', 'Choose a start time that is still to come');
+      if (startAt.getTime() > Date.now() + 366 * DAY) throw new CampaignError(400, 'start', 'Campaigns can be scheduled up to a year ahead');
+      const h = localHour(startAt);
+      if (h < SEND_FROM_HOUR || h >= SEND_UNTIL_HOUR) throw new CampaignError(400, 'start', 'Messages go out between 9 AM and 7 PM. Choose a time in those hours');
+    }
+    await this.matchTemplates(steps, input.active || !!startAt, !!startAt);
     const repeat = input.repeatEveryDays && input.repeatEveryDays > 0 ? Math.min(Math.round(input.repeatEveryDays), 365) : null;
 
     const sameCategory = await db.select({ id: campaignSequences.id }).from(campaignSequences)
@@ -101,13 +109,16 @@ export class CampaignsService {
     if (sameCategory[0] && sameCategory[0].id !== input.id) throw new CampaignError(409, 'duplicate', `${category} already has a sequence`);
 
     let id = input.id;
+    const [before] = id ? await db.select().from(campaignSequences).where(and(eq(campaignSequences.id, id), eq(campaignSequences.tenantId, tenantId))).limit(1) : [];
+    // Chosen with the schedule; stays while the started campaign is on
+    const oneTime = !repeat && (startAt ? !!input.oneTime : !!(input.active && before?.active && before.oneTime));
     if (id) {
-      const [s] = await db.update(campaignSequences).set({ category, active: input.active, repeatEveryDays: repeat, updatedAt: new Date() })
+      const [s] = await db.update(campaignSequences).set({ category, active: input.active, repeatEveryDays: repeat, startAt, oneTime, updatedAt: new Date() })
         .where(and(eq(campaignSequences.id, id), eq(campaignSequences.tenantId, tenantId))).returning();
       if (!s) throw new CampaignError(404, 'not_found', 'Sequence not found');
       await db.delete(campaignSteps).where(eq(campaignSteps.sequenceId, id));
     } else {
-      const [s] = await db.insert(campaignSequences).values({ tenantId, category, active: input.active, repeatEveryDays: repeat, createdBy: userId }).returning();
+      const [s] = await db.insert(campaignSequences).values({ tenantId, category, active: input.active, repeatEveryDays: repeat, startAt, oneTime, createdBy: userId }).returning();
       id = s.id;
     }
     await db.insert(campaignSteps).values(steps.map((s) => ({ sequenceId: id!, ...s })));
@@ -116,13 +127,18 @@ export class CampaignsService {
 
   /**
    * Fits each step to its WAAU template: no more variables than the template has, and the right media type. A campaign
-   * that is on must be sendable, so a missing video/image or variable is refused. Nothing is checked when WAAU can't be reached.
+   * that is on must be sendable, so a missing video/image or variable is refused. A scheduled one starts unattended, so its
+   * templates must also be approved already. Nothing is checked when WAAU can't be reached.
    */
-  private static async matchTemplates(steps: { templateName: string; language: string; params: CampaignParam[]; headerType: StepHeaderType | null; headerUrl: string | null }[], active: boolean) {
+  private static async matchTemplates(steps: { templateName: string; language: string; params: CampaignParam[]; headerType: StepHeaderType | null; headerUrl: string | null }[], active: boolean, scheduled = false) {
     const all = await this.templates().catch((err) => { logger.warn({ err: err?.message }, '[Campaigns] Templates not checked'); return [] as TemplateInfo[]; });
     for (const s of steps) {
       const t = all.find((x) => x.name === s.templateName && x.language === s.language) ?? all.find((x) => x.name === s.templateName);
-      if (!t) continue;
+      if (!t) {
+        if (scheduled && all.length) throw new CampaignError(400, 'template', `${s.templateName} was not found in WAAU. Check the name`);
+        continue;
+      }
+      if (scheduled && t.status !== 'APPROVED') throw new CampaignError(400, 'template', `${t.name} is not approved by WhatsApp yet. Schedule the campaign once it is`);
       s.language = t.language;
       s.params = s.params.slice(0, t.variables);
       if (active && s.params.length < t.variables) throw new CampaignError(400, 'params', `${t.name} needs ${t.variables} variable${t.variables > 1 ? 's' : ''}. Choose them under Variables`);
@@ -250,15 +266,15 @@ export class CampaignsService {
 
   /**
    * Puts a lead or enquiry contact into its category's active sequence (if any). Skipped when the number opted out,
-   * already has an active sequence, or already went through this one.
+   * already has an active sequence, or already went through this one. New contacts don't join a one-time campaign.
    */
-  static async enrol(tenantId: string, c: Contact): Promise<'enrolled' | 'skipped'> {
+  static async enrol(tenantId: string, c: Contact, atStart = false): Promise<'enrolled' | 'skipped'> {
     const phone = normalizePhone(c.phone);
     if (!phone || !c.category?.trim()) return 'skipped';
     const [seq] = await db.select().from(campaignSequences).where(and(
       eq(campaignSequences.tenantId, tenantId), eq(campaignSequences.active, true), sql`lower(${campaignSequences.category}) = ${lc(c.category)}`,
     )).limit(1);
-    if (!seq) return 'skipped';
+    if (!seq || (seq.oneTime && !atStart)) return 'skipped';
     const [opt] = await db.select().from(campaignOptouts).where(and(eq(campaignOptouts.tenantId, tenantId), eq(campaignOptouts.phone, phone))).limit(1);
     if (opt) return 'skipped';
     const [existing] = await db.select({ id: campaignEnrolments.id }).from(campaignEnrolments).where(and(
@@ -292,8 +308,8 @@ export class CampaignsService {
     ));
     const enquiryRows = await db.select().from(clientEnquiries).where(and(eq(clientEnquiries.tenantId, tenantId), sql`lower(${clientEnquiries.category}) = ${cat}`));
     let enrolled = 0;
-    for (const l of leadRows) if (await this.enrol(tenantId, { kind: 'lead', refId: l.id, phone: l.phone, name: l.name, company: l.company, category: l.category, subcategory: l.subcategory }) === 'enrolled') enrolled++;
-    for (const e of enquiryRows) if (await this.enrol(tenantId, { kind: 'enquiry', refId: e.id, phone: e.number, name: e.clientName, category: e.category, subcategory: e.subcategory }) === 'enrolled') enrolled++;
+    for (const l of leadRows) if (await this.enrol(tenantId, { kind: 'lead', refId: l.id, phone: l.phone, name: l.name, company: l.company, category: l.category, subcategory: l.subcategory }, true) === 'enrolled') enrolled++;
+    for (const e of enquiryRows) if (await this.enrol(tenantId, { kind: 'enquiry', refId: e.id, phone: e.number, name: e.clientName, category: e.category, subcategory: e.subcategory }, true) === 'enrolled') enrolled++;
     return { enrolled, checked: leadRows.length + enquiryRows.length };
   }
 
@@ -357,8 +373,41 @@ export class CampaignsService {
   static async sendDue() {
     const now = new Date();
     const hour = localHour(now);
-    if (hour >= SEND_FROM_HOUR && hour < SEND_UNTIL_HOUR) await this.sendRound(now);
+    if (hour >= SEND_FROM_HOUR && hour < SEND_UNTIL_HOUR) {
+      await this.startScheduled(now).catch((err) => logger.error({ err: err?.message }, '[Campaigns] Scheduled start failed'));
+      // A new moment: contacts a scheduled start just added are due from now
+      await this.sendRound(new Date());
+      await this.finishOneTime().catch((err) => logger.warn({ err: err?.message }, '[Campaigns] One-time switch-off failed'));
+    }
     await this.refreshReports().catch((err) => logger.warn({ err: err?.message }, '[Campaigns] Report refresh failed'));
+  }
+
+  /** Scheduled campaigns whose moment has come: switched on, and the category's contacts added. Their messages go out in the same round. */
+  private static async startScheduled(now: Date) {
+    const ready = await db.select().from(campaignSequences).where(lte(campaignSequences.startAt, now));
+    for (const s of ready) {
+      try {
+        // Only if it was not cancelled or moved meanwhile
+        const same = and(eq(campaignSequences.id, s.id), eq(campaignSequences.startAt, s.startAt!));
+        const [on] = await db.update(campaignSequences).set({ active: true, updatedAt: now }).where(same).returning({ id: campaignSequences.id });
+        if (!on) continue;
+        const r = await this.enrolExisting(s.tenantId, s.id);
+        // Cleared last: an interrupted start is picked up again next round (contacts never join twice)
+        await db.update(campaignSequences).set({ startAt: null }).where(same);
+        logger.info({ sequence: s.category, ...r }, '[Campaigns] Scheduled campaign started');
+      } catch (err: any) {
+        logger.error({ sequence: s.category, err: err?.message }, '[Campaigns] Scheduled campaign could not start, trying again next round');
+      }
+    }
+  }
+
+  /** One-time campaigns with nobody left to message switch themselves off */
+  private static async finishOneTime() {
+    const done = await db.update(campaignSequences).set({ active: false, oneTime: false, updatedAt: new Date() }).where(and(
+      eq(campaignSequences.active, true), eq(campaignSequences.oneTime, true), isNull(campaignSequences.startAt),
+      sql`not exists (select 1 from campaign_enrolments e where e.sequence_id = "campaign_sequences"."id" and e.status <> 'stopped')`,
+    )).returning({ category: campaignSequences.category });
+    for (const s of done) logger.info({ sequence: s.category }, '[Campaigns] One-time campaign finished and switched off');
   }
 
   /**

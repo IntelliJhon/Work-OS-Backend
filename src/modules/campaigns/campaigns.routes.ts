@@ -35,6 +35,8 @@ const sequenceSchema = z.object({
   category: z.string().trim().min(1, 'Choose the category').max(80),
   active: z.boolean(),
   repeatEveryDays: z.number().int().min(1).max(365).nullable(),
+  startAt: z.string().datetime({ offset: true, message: 'Choose the date and time' }).nullish(),
+  oneTime: z.boolean().optional(),
   steps: z.array(z.object({
     day: z.number().int().min(1).max(365),
     templateName: z.string().trim().min(1).max(120),
